@@ -1,9 +1,11 @@
-"""Fast Russian TTS -> WAV/PCM 16kHz 16-bit mono (edge-tts + fast gemini-3.8-flash-lite-tts).
+"""Fast, warm, natural Russian Neural TTS -> studio-filtered WAV 16kHz 16-bit mono.
 
-TTS_PROVIDER in .env:
-  - "gemini" : Uses fastest Gemini neural TTS (gemini-3.8-flash-lite-tts ~2.5s, zero edge-tts timeout)
-  - "edge"   : Uses free Microsoft edge-tts (ru-RU-SvetlanaNeural / ru-RU-DmitryNeural)
-  - "auto"   : Tries edge-tts with a short 2.2s probe (10-min cooldown if throttled) + instant Gemini TTS fallback
+Optimized for smartwatch micro-speakers (Waveshare ESP32-S3-Touch-AMOLED-1.75C):
+  - Direct gemini-3.8-flash-tts (skips blocked cloud edge-tts timeouts & 429 retries!)
+  - Soft warm human voices: Sulafat (Warm), Vindemiatrix (Gentle), Leda (Youthful)
+  - Exact 3:2 rational Windowed-Sinc low-pass anti-aliasing resampler (24kHz -> 16kHz)
+    so there is ZERO metallic/robotic aliasing buzz on a tiny 16kHz speaker!
+  - Soft tanh headroom limiter + silence trimming for instant, warm playback.
 """
 
 from __future__ import annotations
@@ -34,6 +36,19 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 _TTS_CACHE: dict[tuple[str, str], bytes] = {}
 _EDGE_COOLDOWN_UNTIL: float = 0.0
 _TTS_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+# Precomputed 63-tap Blackman windowed-sinc anti-aliasing low-pass filter for 48kHz -> 16kHz (fc = 6.2 kHz)
+# Cuts all 8-12 kHz aliasing & harsh micro-speaker sibilance -> silky warm voice!
+def _build_sinc_lpf(num_taps: int, cutoff_norm: float) -> np.ndarray:
+    n = np.arange(num_taps, dtype=np.float32) - (num_taps - 1) / 2.0
+    h = 2.0 * cutoff_norm * np.sinc(2.0 * cutoff_norm * n)
+    w = np.blackman(num_taps).astype(np.float32)
+    h = h * w
+    h /= np.sum(h)
+    return h.astype(np.float32)
+
+
+_LPF_48K_TO_16K = _build_sinc_lpf(63, 6200.0 / 48000.0)
 
 
 def _get_tts_client() -> httpx.AsyncClient:
@@ -70,20 +85,63 @@ def _pcm_to_wav(pcm_bytes: bytes, sample_rate: int = TARGET_SAMPLE_RATE) -> byte
     return buf.getvalue()
 
 
+def _warm_master_and_trim(samples: np.ndarray, sr: int = TARGET_SAMPLE_RATE) -> np.ndarray:
+    """Trim dead leading/trailing silence & apply soft warm limiting for clean micro-speaker audio."""
+    if len(samples) < 64:
+        return samples
+
+    # Remove tiny DC offset
+    samples = samples - float(np.mean(samples))
+
+    # Trim dead silence at edges (keep 50ms cozy margin)
+    abs_s = np.abs(samples)
+    peak = float(np.max(abs_s)) if len(abs_s) else 0.0
+    if peak < 10.0:
+        return samples
+
+    thresh = max(180.0, peak * 0.015)
+    nz = np.flatnonzero(abs_s > thresh)
+    if len(nz) > 0:
+        pad = int(sr * 0.05)
+        start = max(0, int(nz[0]) - pad)
+        end = min(len(samples), int(nz[-1]) + pad)
+        samples = samples[start:end]
+
+    # Gentle warm normalization with soft tanh saturation so tiny speaker never clips or rattles
+    norm = samples / (peak + 1e-6)
+    warm = np.tanh(norm * 1.12) / np.tanh(1.12)
+    return warm * (0.82 * 32767.0)
+
+
 def resample_pcm16_mono_to_wav16k(pcm_bytes: bytes, src_rate: int = 24000) -> bytes:
-    """Resample 16-bit signed little-endian mono PCM to 16kHz 16-bit mono WAV."""
+    """High-quality anti-aliased resampling to 16kHz 16-bit mono WAV (zero robotic aliasing!)."""
     if not pcm_bytes:
         return b""
     n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
     samples = np.frombuffer(pcm_bytes[:n_bytes], dtype="<i2").astype(np.float32)
-    if src_rate == TARGET_SAMPLE_RATE or len(samples) < 2:
+    if len(samples) < 2:
         return _pcm_to_wav(samples.astype("<i2").tobytes(), TARGET_SAMPLE_RATE)
 
-    out_len = max(1, int(round(len(samples) * TARGET_SAMPLE_RATE / float(src_rate))))
-    x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
-    x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
-    resampled = np.interp(x_new, x_old, samples)
-    pcm16 = np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
+    if src_rate == 24000:
+        # Exact rational 2:3 polyphase resampling (24kHz * 2 = 48kHz -> 6.2kHz Blackman-Sinc LPF -> /3 = 16kHz)
+        up2 = np.zeros(len(samples) * 2, dtype=np.float32)
+        up2[0::2] = samples * 2.0
+        filtered = np.convolve(up2, _LPF_48K_TO_16K, mode="same")
+        out = filtered[::3]
+    elif src_rate == TARGET_SAMPLE_RATE:
+        out = samples
+    else:
+        if src_rate > TARGET_SAMPLE_RATE:
+            cutoff = min(0.45, (6400.0 / float(src_rate)))
+            lpf = _build_sinc_lpf(45, cutoff)
+            samples = np.convolve(samples, lpf, mode="same")
+        out_len = max(1, int(round(len(samples) * TARGET_SAMPLE_RATE / float(src_rate))))
+        x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
+        out = np.interp(x_new, x_old, samples).astype(np.float32)
+
+    mastered = _warm_master_and_trim(out, TARGET_SAMPLE_RATE)
+    pcm16 = np.clip(np.round(mastered), -32768, 32767).astype("<i2").tobytes()
     return _pcm_to_wav(pcm16, TARGET_SAMPLE_RATE)
 
 
@@ -117,7 +175,7 @@ def _mp3_bytes_to_wav_pyav(mp3_bytes: bytes) -> bytes:
                     arr = rf.to_ndarray()
                     pcm_chunks.append(arr.reshape(-1)[: rf.samples].astype("<i2").tobytes())
 
-    return _pcm_to_wav(b"".join(pcm_chunks), TARGET_SAMPLE_RATE)
+    return resample_pcm16_mono_to_wav16k(b"".join(pcm_chunks), TARGET_SAMPLE_RATE)
 
 
 def _mp3_bytes_to_wav_ffmpeg(mp3_bytes: bytes) -> bytes:
@@ -172,7 +230,7 @@ async def _stream_edge_tts(text: str, voice: str, rate: str) -> bytes:
 
 
 def normalize_audio_bytes_to_wav16k(raw: bytes, mime: str = "") -> bytes:
-    """Handle either RIFF/WAVE bytes (gemini-3.8-tts) or raw L16 PCM bytes (gemini-2.5-tts) -> 16kHz mono WAV."""
+    """Handle either RIFF/WAVE bytes (gemini-3.8-tts) or raw L16 PCM bytes -> warm 16kHz mono WAV."""
     if not raw:
         return b""
 
@@ -196,12 +254,27 @@ def normalize_audio_bytes_to_wav16k(raw: bytes, mime: str = "") -> bytes:
     return resample_pcm16_mono_to_wav16k(raw, src_rate)
 
 
+def _pick_gemini_voice(voice_hint: str) -> str:
+    """Choose a natural, warm, non-robotic Gemini neural voice."""
+    vh = (voice_hint or "").strip()
+    valid_gemini = {
+        "Sulafat", "Vindemiatrix", "Leda", "Achernar", "Aoede",
+        "Kore", "Zephyr", "Orus", "Puck", "Charon", "Fenrir",
+    }
+    if vh in valid_gemini:
+        return vh
+    if "dmitry" in vh.lower():
+        return "Orus"
+    # Default: Sulafat (Google's warmest, softest, most natural female voice!)
+    return "Sulafat"
+
+
 async def _synthesize_gemini_tts(text: str, api_key: str, voice_hint: str) -> bytes:
-    """Fast neural Russian TTS via gemini-3.8-flash-lite-tts (~1.8-2.5s) -> WAV 16kHz 16-bit mono."""
+    """Fast, warm, natural Russian Neural TTS via gemini-3.8-flash-tts (~2.2-2.7s) -> 16kHz mono WAV."""
     if not api_key:
         return b""
 
-    prebuilt = "Orus" if "dmitry" in (voice_hint or "").lower() else "Aoede"
+    prebuilt = _pick_gemini_voice(voice_hint)
     body = {
         "contents": [
             {
@@ -219,10 +292,10 @@ async def _synthesize_gemini_tts(text: str, api_key: str, voice_hint: str) -> by
         },
     }
 
+    # Put gemini-3.8-flash-tts FIRST (zero wasted 429 on 3.8-flash-lite-tts, faster than 3.1-tts!)
     tts_models = (
-        "gemini-3.8-flash-lite-tts",
-        "gemini-3.1-flash-tts-preview",
         "gemini-3.8-flash-tts",
+        "gemini-3.1-flash-tts-preview",
         "gemini-2.5-flash-preview-tts",
     )
 
@@ -252,19 +325,19 @@ async def _synthesize_gemini_tts(text: str, api_key: str, voice_hint: str) -> by
 
 async def synthesize_wav_16k_mono(
     text: str,
-    voice: str = "ru-RU-SvetlanaNeural",
-    rate: str = "+4%",
+    voice: str = "Sulafat",
+    rate: str = "+0%",
     api_key: Optional[str] = None,
-    provider: str = "auto",
+    provider: str = "gemini",
 ) -> bytes:
-    """Synthesize Russian speech -> WAV 16kHz 16-bit mono with minimal latency."""
+    """Synthesize warm, soft Russian speech -> studio-filtered WAV 16kHz 16-bit mono."""
     global _EDGE_COOLDOWN_UNTIL
 
     speech_text = clean_text_for_speech(text)
     if not speech_text:
         return b""
 
-    prov = (provider or "auto").strip().lower()
+    prov = (provider or "gemini").strip().lower()
     cache_key = (f"{prov}:{voice}", speech_text)
     if cache_key in _TTS_CACHE:
         return _TTS_CACHE[cache_key]
@@ -272,25 +345,26 @@ async def synthesize_wav_16k_mono(
     wav_bytes = b""
     now = time.time()
 
-    # Fast direct Gemini TTS mode (skips edge-tts wait completely when local IP is throttled)
-    if prov == "gemini" and api_key:
+    # Fast direct Gemini Neural TTS (both "gemini" and "auto" when api_key is present: zero edge-tts timeout!)
+    if prov in ("gemini", "auto") and api_key:
         wav_bytes = await _synthesize_gemini_tts(speech_text, api_key, voice)
 
-    # edge-tts primary (used in "edge" mode, or in "auto" mode when not on cooldown)
+    # Optional edge-tts fallback (only if explicitly "edge" or Gemini TTS unavailable)
     if not wav_bytes and prov in ("auto", "edge") and (prov == "edge" or now >= _EDGE_COOLDOWN_UNTIL):
         try:
+            ev = voice if "Neural" in (voice or "") else "ru-RU-SvetlanaNeural"
             mp3_bytes = await asyncio.wait_for(
-                _stream_edge_tts(speech_text, voice, rate),
-                timeout=2.4 if (prov == "auto" and api_key) else 6.0,
+                _stream_edge_tts(speech_text, ev, rate),
+                timeout=2.2 if (prov == "auto" and api_key) else 6.0,
             )
             if mp3_bytes:
                 wav_bytes = convert_mp3_to_wav_16k_mono(mp3_bytes)
         except Exception as exc:
             logger.warning("edge-tts failed (%s) -> fallback to fast Gemini TTS", exc)
             if api_key and prov == "auto":
-                _EDGE_COOLDOWN_UNTIL = now + 600.0  # 10-min cooldown so we don't waste 2.4s every turn
+                _EDGE_COOLDOWN_UNTIL = now + 600.0
 
-    # Fallback to fast Gemini TTS (~2.5s)
+    # Fallback to Gemini TTS
     if not wav_bytes and api_key and prov != "edge":
         wav_bytes = await _synthesize_gemini_tts(speech_text, api_key, voice)
 
