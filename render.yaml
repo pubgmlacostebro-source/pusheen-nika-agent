@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: pusheen-nika-agent
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3-flash-preview
+      - key: GEMINI_FALLBACK_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_THINKING_LEVEL
+        value: MINIMAL
+      - key: TTS_PROVIDER
+        value: auto
+      - key: TTS_VOICE
+        value: ru-RU-SvetlanaNeural
+      - key: TTS_RATE
+        value: "+4%"
+      - key: DEFAULT_CITY
+        value: Москва
+      - key: MAX_AUDIO_SECONDS
+        value: "12"
+      - key: MAX_HISTORY_TURNS
+        value: "8"
