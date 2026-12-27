@@ -16,11 +16,11 @@ services:
       - key: GEMINI_THINKING_LEVEL
         value: MINIMAL
       - key: TTS_PROVIDER
-        value: auto
+        value: gemini
       - key: TTS_VOICE
-        value: ru-RU-SvetlanaNeural
+        value: Sulafat
       - key: TTS_RATE
-        value: "+4%"
+        value: "+0%"
       - key: DEFAULT_CITY
         value: Москва
       - key: MAX_AUDIO_SECONDS
